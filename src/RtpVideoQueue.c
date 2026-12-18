@@ -325,10 +325,7 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     }
 
     unsigned int i;
-    // reed_solomon_decode() only reconstructs marked data shards and never
-    // dereferences marked (missing) parity shard slots, so only allocate
-    // recovery buffers for missing data shards.
-    for (i = 0; i < queue->bufferDataPackets; i++) {
+    for (i = 0; i < totalPackets; i++) {
         if (marks[i]) {
             packets[i] = malloc(packetBufferSize);
             if (packets[i] == NULL) {
@@ -356,10 +353,10 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     }
 
 cleanup_packets:
-    for (i = 0; i < queue->bufferDataPackets; i++) {
+    for (i = 0; i < totalPackets; i++) {
         if (marks[i]) {
             // Only submit frame data, not FEC packets
-            if (ret == 0) {
+            if (ret == 0 && i < queue->bufferDataPackets) {
                 PRTPV_QUEUE_ENTRY queueEntry = (PRTPV_QUEUE_ENTRY)&packets[i][receiveSize];
                 PRTP_PACKET rtpPacket = (PRTP_PACKET) packets[i];
                 rtpPacket->sequenceNumber = U16(i + queue->bufferLowestSequenceNumber);
