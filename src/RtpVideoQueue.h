@@ -71,3 +71,8 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
 uint32_t RtpvGetCurrentFrameNumber(PRTP_VIDEO_QUEUE queue);
 void RtpvSubmitQueuedPackets(PRTP_VIDEO_QUEUE queue);
 void RtpvGetStats(PRTP_VIDEO_QUEUE queue, PRTP_VIDEO_STATS stats);
+
+void videoPacketPoolEnsure(size_t payloadSize);
+void videoPacketPoolRelease(void);
+void* videoPacketAlloc(size_t payloadSize);
+void videoPacketFree(void* ptr);
