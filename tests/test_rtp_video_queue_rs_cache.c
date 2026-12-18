@@ -14,6 +14,7 @@
 int AppVersionQuad[4] = {7, 1, 431, 0};
 STREAM_CONFIGURATION StreamConfig = {.packetSize = 1392};
 CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
+LiLogMessage LogMessageCb = NULL;
 uint32_t EncryptionFeaturesEnabled = 0;
 
 static unsigned rs_new_calls = 0;
