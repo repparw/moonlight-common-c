@@ -17,260 +17,147 @@
 // RTP packets use a 90 KHz presentation timestamp clock
 #define PTS_DIVISOR 90
 
-#define VIDEO_PACKET_POOL_CAPACITY 512u
-#define VIDEO_PACKET_POOL_EMPTY    0xFFFFu
-
 #if defined(__SANITIZE_ADDRESS__)
-#define VPP_USE_ASAN 1
+#define RTPV_ASAN
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
-#define VPP_USE_ASAN 1
+#define RTPV_ASAN
 #endif
 #endif
 
-#ifdef VPP_USE_ASAN
+#ifdef RTPV_ASAN
 #include <sanitizer/asan_interface.h>
-#define VPP_ASAN_POISON(addr, size)   ASAN_POISON_MEMORY_REGION((addr), (size))
-#define VPP_ASAN_UNPOISON(addr, size) ASAN_UNPOISON_MEMORY_REGION((addr), (size))
-#else
-#define VPP_ASAN_POISON(addr, size)   ((void)0)
-#define VPP_ASAN_UNPOISON(addr, size) ((void)0)
 #endif
 
-#if defined(_MSC_VER) && !defined(__clang__)
-typedef volatile LONG vpp_atomic_u32;
+// A 4K60 stream at 150 Mbps can span several hundred packets per frame.
+// Keep the slab at or below 1 MiB for normal packet sizes. Larger packets and
+// bursts that exhaust the pool still use the heap.
+#define VIDEO_PACKET_SLOTS 512
+#define NO_FREE_SLOT VIDEO_PACKET_SLOTS
 
-static inline uint32_t vppAtomicLoad(const vpp_atomic_u32* p) {
-    return (uint32_t)InterlockedCompareExchange((volatile LONG*)p, 0, 0);
-}
+typedef struct _VIDEO_PACKET_POOL {
+    atomic_uint refs;
+    atomic_uint head;
+    unsigned int next[VIDEO_PACKET_SLOTS];
+    size_t stride;
+    unsigned char* slots;
+} VIDEO_PACKET_POOL;
 
-static inline void vppAtomicStore(vpp_atomic_u32* p, uint32_t v) {
-    InterlockedExchange(p, (LONG)v);
-}
+// Preserve malloc's alignment for the packet and its trailing queue entry.
+// A NULL pool identifies a standalone heap allocation.
+typedef union _VIDEO_PACKET_HEADER {
+    struct {
+        VIDEO_PACKET_POOL* pool;
+        unsigned int index;
+    } slot;
+    unsigned char padding[16];
+} VIDEO_PACKET_HEADER;
 
-static inline uint32_t vppAtomicInc(vpp_atomic_u32* p) {
-    return (uint32_t)InterlockedIncrement(p);
-}
-
-static inline uint32_t vppAtomicDec(vpp_atomic_u32* p) {
-    return (uint32_t)InterlockedDecrement(p);
-}
-
-static inline bool vppAtomicCasWeak(vpp_atomic_u32* p, uint32_t* expected, uint32_t desired) {
-    uint32_t exp = *expected;
-    uint32_t prev = (uint32_t)InterlockedCompareExchange(p, (LONG)desired, (LONG)exp);
-    if (prev == exp) {
-        return true;
+static VIDEO_PACKET_POOL* createPacketPool(size_t size) {
+    if (size > 2048 - sizeof(VIDEO_PACKET_HEADER)) {
+        return NULL;
     }
-    *expected = prev;
-    return false;
-}
-#else
-#include <stdatomic.h>
-typedef _Atomic uint32_t vpp_atomic_u32;
 
-static inline uint32_t vppAtomicLoad(const vpp_atomic_u32* p) {
-    return atomic_load_explicit((vpp_atomic_u32*)p, memory_order_acquire);
-}
+    VIDEO_PACKET_POOL* pool = malloc(sizeof(*pool));
+    if (pool == NULL) {
+        return NULL;
+    }
 
-static inline void vppAtomicStore(vpp_atomic_u32* p, uint32_t v) {
-    atomic_store_explicit(p, v, memory_order_release);
-}
+    pool->stride = (sizeof(VIDEO_PACKET_HEADER) + size + 15) & ~(size_t)15;
+    pool->slots = malloc(pool->stride * VIDEO_PACKET_SLOTS);
+    if (pool->slots == NULL) {
+        free(pool);
+        return NULL;
+    }
 
-static inline uint32_t vppAtomicInc(vpp_atomic_u32* p) {
-    return atomic_fetch_add_explicit(p, 1u, memory_order_relaxed) + 1u;
-}
-
-static inline uint32_t vppAtomicDec(vpp_atomic_u32* p) {
-    return atomic_fetch_sub_explicit(p, 1u, memory_order_acq_rel) - 1u;
-}
-
-static inline bool vppAtomicCasWeak(vpp_atomic_u32* p, uint32_t* expected, uint32_t desired) {
-    return atomic_compare_exchange_weak_explicit(p, expected, desired,
-                                                 memory_order_acq_rel,
-                                                 memory_order_acquire);
-}
+    atomic_init(&pool->refs, 1); // One queue reference plus one per outstanding packet
+    atomic_init(&pool->head, 0);
+    for (unsigned int i = 0; i < VIDEO_PACKET_SLOTS; i++) {
+        VIDEO_PACKET_HEADER* header = (VIDEO_PACKET_HEADER*)(pool->slots + i * pool->stride);
+        header->slot.pool = pool;
+        header->slot.index = i;
+        pool->next[i] = i + 1;
+#ifdef RTPV_ASAN
+        ASAN_POISON_MEMORY_REGION(header + 1, pool->stride - sizeof(*header));
 #endif
+    }
+    return pool;
+}
 
-typedef struct _VIDEO_PACKET_POOL VIDEO_PACKET_POOL;
-
-typedef struct _VIDEO_PACKET_BUF_HEADER {
-    VIDEO_PACKET_POOL* pool;
-    uint32_t slotIndex;
-    uint32_t inUse;
-#if UINTPTR_MAX == 0xFFFFFFFFu
-    uint32_t reserved;
+static void releasePacketPool(VIDEO_PACKET_POOL* pool) {
+    if (atomic_fetch_sub_explicit(&pool->refs, 1, memory_order_acq_rel) == 1) {
+#ifdef RTPV_ASAN
+        ASAN_UNPOISON_MEMORY_REGION(pool->slots, pool->stride * VIDEO_PACKET_SLOTS);
 #endif
-} VIDEO_PACKET_BUF_HEADER, *PVIDEO_PACKET_BUF_HEADER;
-
-_Static_assert(sizeof(VIDEO_PACKET_BUF_HEADER) == 16,
-               "VIDEO_PACKET_BUF_HEADER must be 16 bytes");
-
-struct _VIDEO_PACKET_POOL {
-    vpp_atomic_u32 freeHead; // (tag << 16) | idx, where idx == VIDEO_PACKET_POOL_EMPTY means empty
-    vpp_atomic_u32 refCount; // 1 for active pool + 1 per checked-out slot
-    size_t payloadCapacity;
-    size_t slotStride;
-    uint8_t* slab;
-    uint16_t nextFree[VIDEO_PACKET_POOL_CAPACITY];
-};
-
-static VIDEO_PACKET_POOL* activeVideoPacketPool = NULL;
-
-static void videoPacketPoolDeref(VIDEO_PACKET_POOL* pool) {
-    if (vppAtomicDec(&pool->refCount) == 0u) {
-        VPP_ASAN_UNPOISON(pool->slab, VIDEO_PACKET_POOL_CAPACITY * pool->slotStride);
-        free(pool->slab);
+        free(pool->slots);
         free(pool);
     }
 }
 
-void videoPacketPoolEnsure(size_t payloadSize) {
-    if (payloadSize == 0 || payloadSize > SIZE_MAX - sizeof(VIDEO_PACKET_BUF_HEADER) - 15u) {
-        return;
-    }
-
-    if (activeVideoPacketPool != NULL && activeVideoPacketPool->payloadCapacity >= payloadSize) {
-        return;
-    }
-
-    size_t slotStride = (sizeof(VIDEO_PACKET_BUF_HEADER) + payloadSize + 15u) & ~(size_t)15u;
-    if (slotStride > SIZE_MAX / VIDEO_PACKET_POOL_CAPACITY) {
-        return;
-    }
-
-    VIDEO_PACKET_POOL* pool = (VIDEO_PACKET_POOL*)calloc(1, sizeof(VIDEO_PACKET_POOL));
-    if (pool == NULL) {
-        return;
-    }
-
-    pool->slab = (uint8_t*)malloc(VIDEO_PACKET_POOL_CAPACITY * slotStride);
-    if (pool->slab == NULL) {
-        free(pool);
-        return;
-    }
-
-    pool->payloadCapacity = payloadSize;
-    pool->slotStride = slotStride;
-    vppAtomicStore(&pool->refCount, 1u);
-
-    for (uint32_t i = 0; i < VIDEO_PACKET_POOL_CAPACITY; i++) {
-        pool->nextFree[i] = (i + 1u < VIDEO_PACKET_POOL_CAPACITY)
-                            ? (uint16_t)(i + 1u)
-                            : (uint16_t)VIDEO_PACKET_POOL_EMPTY;
-
-        uint8_t* slot = pool->slab + ((size_t)i * slotStride);
-        PVIDEO_PACKET_BUF_HEADER hdr = (PVIDEO_PACKET_BUF_HEADER)slot;
-        hdr->pool = pool;
-        hdr->slotIndex = i;
-        hdr->inUse = 0u;
-#if UINTPTR_MAX == 0xFFFFFFFFu
-        hdr->reserved = 0u;
+// Only the receive thread pops slots, including during FEC recovery.
+// Other threads can only push, so the head cannot be removed and reused
+// between our read of next[index] and the compare-exchange.
+void* RtpvAllocatePacket(PRTP_VIDEO_QUEUE queue, size_t size) {
+    VIDEO_PACKET_POOL* pool = queue->packetPool;
+    if (pool != NULL && size <= pool->stride - sizeof(VIDEO_PACKET_HEADER)) {
+        unsigned int index = atomic_load_explicit(&pool->head, memory_order_acquire);
+        while (index != NO_FREE_SLOT) {
+            unsigned int next = pool->next[index];
+            if (atomic_compare_exchange_weak_explicit(&pool->head, &index, next,
+                                                       memory_order_acquire, memory_order_acquire)) {
+                atomic_fetch_add_explicit(&pool->refs, 1, memory_order_relaxed);
+                void* packet = pool->slots + index * pool->stride + sizeof(VIDEO_PACKET_HEADER);
+#ifdef RTPV_ASAN
+                ASAN_UNPOISON_MEMORY_REGION(packet, size);
 #endif
-        VPP_ASAN_POISON(slot + sizeof(VIDEO_PACKET_BUF_HEADER), payloadSize);
-    }
-
-    vppAtomicStore(&pool->freeHead, 0u);
-
-    VIDEO_PACKET_POOL* oldPool = activeVideoPacketPool;
-    activeVideoPacketPool = pool;
-    if (oldPool != NULL) {
-        videoPacketPoolDeref(oldPool);
-    }
-}
-
-void videoPacketPoolRelease(void) {
-    VIDEO_PACKET_POOL* oldPool = activeVideoPacketPool;
-    activeVideoPacketPool = NULL;
-    if (oldPool != NULL) {
-        videoPacketPoolDeref(oldPool);
-    }
-}
-
-void* videoPacketAlloc(size_t payloadSize) {
-    VIDEO_PACKET_POOL* pool = activeVideoPacketPool;
-    if (pool != NULL && payloadSize <= pool->payloadCapacity) {
-        uint32_t head = vppAtomicLoad(&pool->freeHead);
-        for (;;) {
-            uint16_t idx = (uint16_t)(head & 0xFFFFu);
-            if (idx == VIDEO_PACKET_POOL_EMPTY) {
-                break;
-            }
-
-            uint16_t nextIdx = pool->nextFree[idx];
-            uint32_t nextHead = (((head >> 16) + 1u) << 16) | (uint32_t)nextIdx;
-            if (vppAtomicCasWeak(&pool->freeHead, &head, nextHead)) {
-                vppAtomicInc(&pool->refCount);
-
-                uint8_t* slot = pool->slab + ((size_t)idx * pool->slotStride);
-                PVIDEO_PACKET_BUF_HEADER hdr = (PVIDEO_PACKET_BUF_HEADER)slot;
-                LC_ASSERT(hdr->pool == pool);
-                LC_ASSERT(hdr->slotIndex == idx);
-                LC_ASSERT(hdr->inUse == 0u);
-                hdr->inUse = 1u;
-
-                void* payload = slot + sizeof(VIDEO_PACKET_BUF_HEADER);
-                VPP_ASAN_UNPOISON(payload, pool->payloadCapacity);
-                return payload;
+                return packet;
             }
         }
     }
 
-    if (payloadSize > SIZE_MAX - sizeof(VIDEO_PACKET_BUF_HEADER)) {
+    if (size > SIZE_MAX - sizeof(VIDEO_PACKET_HEADER)) {
         return NULL;
     }
 
-    PVIDEO_PACKET_BUF_HEADER hdr = (PVIDEO_PACKET_BUF_HEADER)malloc(sizeof(VIDEO_PACKET_BUF_HEADER) + payloadSize);
-    if (hdr == NULL) {
+    VIDEO_PACKET_HEADER* header = malloc(sizeof(*header) + size);
+    if (header == NULL) {
         return NULL;
     }
-
-    hdr->pool = NULL;
-    hdr->slotIndex = VIDEO_PACKET_POOL_EMPTY;
-    hdr->inUse = 1u;
-#if UINTPTR_MAX == 0xFFFFFFFFu
-    hdr->reserved = 0u;
-#endif
-    return (void*)(hdr + 1);
+    header->slot.pool = NULL;
+    return header + 1;
 }
 
-void videoPacketFree(void* ptr) {
-    if (ptr == NULL) {
+void RtpvFreePacket(void* packet) {
+    if (packet == NULL) {
         return;
     }
 
-    PVIDEO_PACKET_BUF_HEADER hdr = ((PVIDEO_PACKET_BUF_HEADER)ptr) - 1;
-    VIDEO_PACKET_POOL* pool = hdr->pool;
+    VIDEO_PACKET_HEADER* header = (VIDEO_PACKET_HEADER*)packet - 1;
+    VIDEO_PACKET_POOL* pool = header->slot.pool;
     if (pool == NULL) {
-        LC_ASSERT(hdr->inUse == 1u);
-        hdr->inUse = 0u;
-        free(hdr);
+        free(header);
         return;
     }
 
-    uint32_t idx = hdr->slotIndex;
-    LC_ASSERT(idx < VIDEO_PACKET_POOL_CAPACITY);
-    LC_ASSERT(hdr->inUse == 1u);
-    hdr->inUse = 0u;
+#ifdef RTPV_ASAN
+    ASAN_POISON_MEMORY_REGION(packet, pool->stride - sizeof(*header));
+#endif
+    unsigned int index = header->slot.index;
+    unsigned int head = atomic_load_explicit(&pool->head, memory_order_relaxed);
+    do {
+        pool->next[index] = head;
+    } while (!atomic_compare_exchange_weak_explicit(&pool->head, &head, index,
+                                                     memory_order_release, memory_order_relaxed));
 
-    VPP_ASAN_POISON(ptr, pool->payloadCapacity);
-
-    uint32_t head = vppAtomicLoad(&pool->freeHead);
-    for (;;) {
-        pool->nextFree[idx] = (uint16_t)(head & 0xFFFFu);
-        uint32_t nextHead = (((head >> 16) + 1u) << 16) | idx;
-        if (vppAtomicCasWeak(&pool->freeHead, &head, nextHead)) {
-            break;
-        }
-    }
-
-    videoPacketPoolDeref(pool);
+    // A decoder may release the last packet after queue teardown.
+    releasePacketPool(pool);
 }
 
 void RtpvInitializeQueue(PRTP_VIDEO_QUEUE queue) {
     reed_solomon_init();
     memset(queue, 0, sizeof(*queue));
 
+    queue->packetPool = createPacketPool(StreamConfig.packetSize + MAX_RTP_HEADER_SIZE + sizeof(RTPV_QUEUE_ENTRY));
     queue->currentFrameNumber = 1;
 }
 
@@ -278,7 +165,7 @@ static void purgeListEntries(PRTPV_QUEUE_LIST list) {
     while (list->head != NULL) {
         PRTPV_QUEUE_ENTRY entry = list->head;
         list->head = entry->next;
-        videoPacketFree(entry->packet);
+        RtpvFreePacket(entry->packet);
     }
 
     list->tail = NULL;
@@ -288,7 +175,10 @@ static void purgeListEntries(PRTPV_QUEUE_LIST list) {
 void RtpvCleanupQueue(PRTP_VIDEO_QUEUE queue) {
     purgeListEntries(&queue->pendingFecBlockList);
     purgeListEntries(&queue->completedFecBlockList);
-    videoPacketPoolRelease();
+    if (queue->packetPool != NULL) {
+        releasePacketPool(queue->packetPool);
+        queue->packetPool = NULL;
+    }
 }
 
 static void insertEntryIntoList(PRTPV_QUEUE_LIST list, PRTPV_QUEUE_ENTRY entry) {
@@ -437,7 +327,7 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP
     Limelog("FEC recovery returned corrupt packet %d" \
             " (frame %d)", rtpPacket->sequenceNumber, \
             queue->currentFrameNumber);               \
-    videoPacketFree(packets[i]);                      \
+    RtpvFreePacket(packets[i]);                       \
     continue
 
 // Returns 0 if the frame is completely constructed
@@ -574,7 +464,7 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     unsigned int i;
     for (i = 0; i < totalPackets; i++) {
         if (marks[i]) {
-            packets[i] = videoPacketAlloc((size_t)packetBufferSize);
+            packets[i] = RtpvAllocatePacket(queue, packetBufferSize);
             if (packets[i] == NULL) {
                 ret = -4;
                 goto cleanup_packets;
@@ -668,7 +558,7 @@ cleanup_packets:
 
                     // This drop was fake, so we don't want to actually submit it to the depacketizer.
                     // It will get confused because it's already seen this packet before.
-                    videoPacketFree(packets[i]);
+                    RtpvFreePacket(packets[i]);
                     continue;
                 }
 #endif
@@ -699,7 +589,7 @@ cleanup_packets:
                 LC_ASSERT(isBefore16(rtpPacket->sequenceNumber, queue->bufferFirstParitySequenceNumber));
                 queuePacket(queue, queueEntry, rtpPacket, recoveredPacketLength, false, true);
             } else if (packets[i] != NULL) {
-                videoPacketFree(packets[i]);
+                RtpvFreePacket(packets[i]);
             }
         }
     }
@@ -739,7 +629,7 @@ static void stageCompleteFecBlock(PRTP_VIDEO_QUEUE queue) {
                 removeEntryFromList(&queue->pendingFecBlockList, parityEntry);
 
                 // Free the entry and packet
-                videoPacketFree(parityEntry->packet);
+                RtpvFreePacket(parityEntry->packet);
 
                 continue;
             }
