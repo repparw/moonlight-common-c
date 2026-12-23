@@ -1,5 +1,29 @@
 # Moonlight video packet pool benchmark
 
+## Current port on the LG C3
+
+[PR #185](https://github.com/moonlight-stream/moonlight-common-c/pull/185) at `1355560` reduced p50 receiver thread CPU by **157 µs per frame** on the LG C3. All six alternating pairs favored pooling (8.32–16.75%, median 11.67%). Mean CPU per frame also decreased in all six pairs. Send-to-copy latency showed no improvement.
+
+| µs/frame | Parent 10f876b | Port 1355560 | Paired change | Port lower |
+|---|---:|---:|---:|---:|
+| Receiver CPU p50 | 1,331 | 1,182 | −157 | 6/6 |
+| Receiver CPU p99 | 1,878 | 1,730 | −138 | 5/6 |
+| Send to copy p50 | 7,208 | 7,222 | +25 | 2/6 |
+| Send to copy p99 | 8,526 | 8,623 | +118 | 2/6 |
+
+The first two columns are medians of per-leg percentiles. The third is the median of within-pair differences. Each leg measured 150 frames after 30 warmup frames. Treat p99 as preliminary. Sender scheduling varied between runs.
+
+The 2026-12-23 repeat used the original synthetic HEVC packet fixture, 16-packet bursts and the direct-submit receiver below. Both ARM builds ran on the C3 while the Home screensaver was active. Each delivered 49,287 packets per leg and matched the reconstructed bytes in separate intact and 279-erasure controls. A [repeat on x86-64](evidence/x86-repeat.csv) with the same fixture found no consistent saving (p50 receiver CPU +0.95%, port lower in 2/6). This tests the receive path through the decoder input copy. It excludes decoding, display and whole-app performance.
+
+Summarize the [C3 data](evidence/c3-port.csv) and the x86-64 repeat with the same script.
+
+```sh
+python3 replay.py evidence/c3-port.csv
+python3 replay.py evidence/x86-repeat.csv
+```
+
+## Earlier prototype
+
 On an LG C3, the prototype reduced median receiver thread CPU time by 181 µs per frame (13.95% median paired reduction) in six alternating pairs. A 60 fps stream would save about 1.1% of one core at that rate. Median time to copy the frame into a contiguous decoder input buffer showed no clear change.
 
 [Raw C3 measurements](evidence/c3.csv) include all 2,160 frames. Run this in the directory containing this README to reproduce the summary with Python 3.9 or newer. No build or device is required.
@@ -19,7 +43,7 @@ Each column summarizes per-run quantiles. Paired differences and percentages are
 
 ## What ran on the C3
 
-The baseline was [e41355ea](https://github.com/moonlight-stream/moonlight-common-c/commit/e41355ea01670fd4c830b384009d31dd0339a705) with pinned recursive submodules. The candidate added only [the prototype diff](https://github.com/repparw/moonlight-common-c/commit/3c8649fb9e78ea0c963c7cf8328c44771080c19d). The upstream port uses a queue-owned pool, a single consumer and C11 atomics. **These hardware results cover the prototype.** The port has separate functional checks. An earlier x86-64 Linux replay with different pacing and socket handling showed no consistent CPU gain with variable-size frames.
+The baseline was [e41355ea](https://github.com/moonlight-stream/moonlight-common-c/commit/e41355ea01670fd4c830b384009d31dd0339a705) with pinned recursive submodules. The candidate added only [the prototype diff](https://github.com/repparw/moonlight-common-c/commit/3c8649fb9e78ea0c963c7cf8328c44771080c19d). The upstream port uses a queue-owned pool, a single consumer and C11 atomics. The results in this section cover the prototype. An earlier x86-64 Linux replay with different pacing and socket handling showed no consistent CPU gain with variable-size frames.
 
 Both static ARM binaries used the webOS SDK's GCC 14.2, -O2 and NDEBUG. They ran on the same four-core TV. Each process read a prebuilt packet fixture from RAM. A separate process sent 16-packet bursts across 8 ms per frame, at 60 fps, over connected IPv4 loopback sockets. The TV reported a 1 MiB receive buffer. The sender and receiver shared the TV CPU. Scheduling, frequency and background services were uncontrolled.
 
@@ -31,7 +55,7 @@ The timed path includes the receive socket, RTP queue, HEVC depacketizer, direct
 
 The upstream port at 1355560 was compared against 10f876b on a shared Linux host using the same 16-packet pacing. With the [original HEVC input](evidence/x86-hevc.csv), the pool used more p50 CPU in four of six pairs (median paired change +29 µs, +4.75%). With the [portable fixture](evidence/x86-portable.csv) each side won three pairs (−11 µs, −1.62%). There is no consistent x86 win. P99 send-to-copy time rose by a paired 2.18 ms for the portable fixture and 0.04 ms for the original. The portable run also shows large swings in sender intervals. These are short measurements on a shared host, and they do not isolate the pool as the cause of those tails. The same summary command accepts either CSV.
 
-The current baseline and port both reproduced the prototype's reconstructed-buffer hash on the original input, intact and with 279 erasures. This was checked with native ASan and UBSan and webOS ARM builds under QEMU. The port still needs a physical C3 comparison. No whole-application result is claimed.
+The current baseline and port both reproduced the prototype's reconstructed-buffer hash on the original input, intact and with 279 erasures. This was checked with native ASan and UBSan and webOS ARM builds under QEMU. No whole-application result is claimed.
 
 ## Run a portable comparison on Linux
 
