@@ -283,8 +283,8 @@ static void inputSendThreadProc(void* context) {
         else if (holder->packet.header.magic == LE32(MOUSE_MOVE_REL_MAGIC)) {
             uint64_t now = PltGetMillis();
 
-            // Delay for batching if required
-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
+            // Delay for batching if required and no other input packets are waiting
+            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS && LbqGetItemCount(&packetQueue) == 0) {
                 flushInputOnControlStream();
                 PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
@@ -300,6 +300,13 @@ static void inputSendThreadProc(void* context) {
             int deltaY = holder->relMouseDeltaY;
 
             PltUnlockMutex(&batchedInputMutex);
+
+            // If coalesced relative deltas cancel out to (0, 0), no packet will be sent
+            // below. Flush ENet if no more input is waiting so earlier burst packets
+            // queued with moreData=true are not left buffered.
+            if (deltaX == 0 && deltaY == 0 && LbqGetItemCount(&packetQueue) == 0) {
+                flushInputOnControlStream();
+            }
 
             // Send as many packets as it takes to get the entire delta through
             while (deltaX != 0 || deltaY != 0) {
@@ -353,8 +360,8 @@ static void inputSendThreadProc(void* context) {
         else if (holder->packet.header.magic == LE32(MOUSE_MOVE_ABS_MAGIC)) {
             uint64_t now = PltGetMillis();
 
-            // Delay for batching if required
-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
+            // Delay for batching if required and no other input packets are waiting
+            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS && LbqGetItemCount(&packetQueue) == 0) {
                 flushInputOnControlStream();
                 PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
