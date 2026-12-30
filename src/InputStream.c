@@ -283,8 +283,8 @@ static void inputSendThreadProc(void* context) {
         else if (holder->packet.header.magic == LE32(MOUSE_MOVE_REL_MAGIC)) {
             uint64_t now = PltGetMillis();
 
-            // Delay for batching if required
-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
+            // Delay for batching if required and no other input packets are waiting
+            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS && LbqGetItemCount(&packetQueue) == 0) {
                 flushInputOnControlStream();
                 PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
@@ -353,8 +353,8 @@ static void inputSendThreadProc(void* context) {
         else if (holder->packet.header.magic == LE32(MOUSE_MOVE_ABS_MAGIC)) {
             uint64_t now = PltGetMillis();
 
-            // Delay for batching if required
-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
+            // Delay for batching if required and no other input packets are waiting
+            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS && LbqGetItemCount(&packetQueue) == 0) {
                 flushInputOnControlStream();
                 PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
