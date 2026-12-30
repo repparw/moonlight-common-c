@@ -301,6 +301,13 @@ static void inputSendThreadProc(void* context) {
 
             PltUnlockMutex(&batchedInputMutex);
 
+            // If coalesced relative deltas cancel out to (0, 0), no packet will be sent
+            // below. Flush ENet if no more input is waiting so earlier burst packets
+            // queued with moreData=true are not left buffered.
+            if (deltaX == 0 && deltaY == 0 && LbqGetItemCount(&packetQueue) == 0) {
+                flushInputOnControlStream();
+            }
+
             // Send as many packets as it takes to get the entire delta through
             while (deltaX != 0 || deltaY != 0) {
                 bool more = false;

@@ -95,3 +95,34 @@ target_include_directories(moonlight-common-c SYSTEM PRIVATE
 )
 
 target_compile_definitions(moonlight-common-c PRIVATE HAS_SOCKLEN_T)
+
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  include(CTest)
+  if(BUILD_TESTING)
+    add_executable(test_input_stream
+      tests/test_input_stream.c
+      src/LinkedBlockingQueue.c
+      src/Platform.c
+      src/PlatformSockets.c
+    )
+    target_link_libraries(test_input_stream PRIVATE enet)
+    if(MSVC)
+      target_compile_options(test_input_stream PRIVATE /W3 /wd4100 /wd4232 /wd5105 /WX /experimental:c11atomics)
+      target_link_libraries(test_input_stream PRIVATE ws2_32.lib winmm.lib)
+    elseif(MINGW)
+      target_link_libraries(test_input_stream PRIVATE -lws2_32 -lwinmm)
+    else()
+      find_package(Threads REQUIRED)
+      target_link_libraries(test_input_stream PRIVATE Threads::Threads)
+      target_compile_options(test_input_stream PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror)
+    endif()
+    if("${BUILD_TYPE}" STREQUAL "XDEBUG")
+      target_compile_definitions(test_input_stream PRIVATE LC_DEBUG)
+    else()
+      target_compile_definitions(test_input_stream PRIVATE NDEBUG)
+    endif()
+    target_include_directories(test_input_stream PRIVATE src)
+    target_compile_definitions(test_input_stream PRIVATE HAS_SOCKLEN_T)
+    add_test(NAME test_input_stream COMMAND test_input_stream)
+  endif()
+endif()
