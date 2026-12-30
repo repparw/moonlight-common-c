@@ -38,7 +38,8 @@ static ENetPeer* gServerPeer = NULL;
 
 int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uint8_t channelId, uint32_t flags, bool moreData) {
     ENetPacket* pkt;
-    int err;
+    int sendErr;
+    int serviceErr = 0;
 
     atomic_fetch_add_explicit(&gSendCalls, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&gClockUs, atomic_load_explicit(&gSendStepUs, memory_order_relaxed), memory_order_relaxed);
@@ -49,14 +50,18 @@ int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uin
     }
 
     PltLockMutex(&gEnetMutex);
-    err = enet_peer_send(gClientPeer, channelId, pkt);
-    if (err == 0 && !moreData) {
-        err = enet_host_service(gClient, NULL, 0);
+    sendErr = enet_peer_send(gClientPeer, channelId, pkt);
+    if (sendErr == 0 && !moreData) {
+        serviceErr = enet_host_service(gClient, NULL, 0);
     }
     PltUnlockMutex(&gEnetMutex);
 
-    if (err < 0) {
+    if (sendErr != 0) {
         enet_packet_destroy(pkt);
+        return -1;
+    }
+
+    if (serviceErr < 0) {
         return -1;
     }
 
@@ -270,6 +275,15 @@ static void settleLoopbackEnet(void) {
     }
 }
 
+// Clean up an initialized input stream when inputSendThread was never started.
+// Signal shutdown on the queues first so LbqDestroyLinkedBlockingQueue's debug assertion holds.
+static void destroyUnstartedInputStream(void) {
+    atomic_store_explicit(&initialized, false, memory_order_release);
+    LbqSignalQueueShutdown(&packetHolderFreeList);
+    LbqSignalQueueShutdown(&packetQueue);
+    destroyInputStream();
+}
+
 // Wait until inputSendThreadProc has finished processing expectedHolders holders
 // (they are returned to packetHolderFreeList right before looping back to wait).
 static bool waitForHoldersDrained(int expectedHolders, uint32_t timeoutMs) {
@@ -315,20 +329,20 @@ static bool testZeroDeltaCoalescedTailFlushesAllPhases(void) {
             LiSendMouseMoveEvent(1, 0) != 0 ||
             LiSendMouseMoveEvent(-1, 0) != 0) {
             fprintf(stderr, "Failed to queue events at phase %d\n", phase);
-            destroyInputStream();
+            destroyUnstartedInputStream();
             return false;
         }
 
         if (LbqGetItemCount(&packetQueue) != 5) {
             fprintf(stderr, "Expected 5 queued holders, got %d\n", LbqGetItemCount(&packetQueue));
-            destroyInputStream();
+            destroyUnstartedInputStream();
             return false;
         }
 
         // Start inputSendThread directly so only our 5 queued holders drain
         if (PltCreateThread("InputSend", inputSendThreadProc, NULL, &inputSendThread) != 0) {
             fprintf(stderr, "PltCreateThread failed at phase %d\n", phase);
-            destroyInputStream();
+            destroyUnstartedInputStream();
             return false;
         }
 
@@ -394,13 +408,18 @@ static bool testQueuedClickSkipsBatchingSleep(void) {
         LiSendMouseMoveEvent(2, 4) != 0 ||
         LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT) != 0) {
         fprintf(stderr, "Failed to queue relative click burst\n");
-        destroyInputStream();
+        destroyUnstartedInputStream();
         return false;
     }
 
-    if (PltCreateThread("InputSend", inputSendThreadProc, NULL, &inputSendThread) != 0 ||
-        !waitForHoldersDrained(4, 500)) {
-        fprintf(stderr, "Failed to drain relative click burst\n");
+    if (PltCreateThread("InputSend", inputSendThreadProc, NULL, &inputSendThread) != 0) {
+        fprintf(stderr, "PltCreateThread failed for relative click burst\n");
+        destroyUnstartedInputStream();
+        return false;
+    }
+
+    if (!waitForHoldersDrained(4, 500)) {
+        fprintf(stderr, "Timed out draining relative click burst\n");
         stopInputStream();
         destroyInputStream();
         return false;
@@ -430,13 +449,18 @@ static bool testQueuedClickSkipsBatchingSleep(void) {
         LiSendMousePositionEvent(120, 220, 1920, 1080) != 0 ||
         LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT) != 0) {
         fprintf(stderr, "Failed to queue absolute click burst\n");
-        destroyInputStream();
+        destroyUnstartedInputStream();
         return false;
     }
 
-    if (PltCreateThread("InputSend", inputSendThreadProc, NULL, &inputSendThread) != 0 ||
-        !waitForHoldersDrained(4, 500)) {
-        fprintf(stderr, "Failed to drain absolute click burst\n");
+    if (PltCreateThread("InputSend", inputSendThreadProc, NULL, &inputSendThread) != 0) {
+        fprintf(stderr, "PltCreateThread failed for absolute click burst\n");
+        destroyUnstartedInputStream();
+        return false;
+    }
+
+    if (!waitForHoldersDrained(4, 500)) {
+        fprintf(stderr, "Timed out draining absolute click burst\n");
         stopInputStream();
         destroyInputStream();
         return false;
@@ -472,7 +496,7 @@ static bool testMotionOnlyPreservesBatchingSleep(void) {
 
     if (PltCreateThread("InputSend", inputSendThreadProc, NULL, &inputSendThread) != 0) {
         fprintf(stderr, "PltCreateThread failed in motion-only test\n");
-        destroyInputStream();
+        destroyUnstartedInputStream();
         return false;
     }
 
